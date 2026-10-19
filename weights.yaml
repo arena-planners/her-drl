@@ -2,3 +2,4 @@ files:
   - repo: arena-rosnav/her-drl
     filename: best_val.pth
     dest: model/best_val.pth
+    sha256: c19efd445bff7bc4f11a0b02470bc1aea6aa41ba3f9df305f91adab8b3e86293
