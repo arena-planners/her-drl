@@ -1,4 +1,5 @@
 action_type: differential_drive
+rate_hz: 4
 sensor_needs: []
 controls_orientation: false
 
@@ -43,4 +44,4 @@ observations:
     subgoal_from_plan:
       type: SubgoalGenerator
       params:
-        lookahead: 2.0
+        lookahead: 8.0

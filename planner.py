@@ -4,10 +4,9 @@ Reconstructs, outside the upstream ``crowd_sim`` simulator, the per-(robot,
 human) joint state and runs the value-based GAT policy
 (``crowd_nav/data/multi/GAT_DRL``) for a SINGLE robot. The committed checkpoint
 ``model/best_val.pth`` is exactly ``self.model.state_dict()`` of the GAT
-``ValueNetwork`` (a value model, not an actor); action selection is the
-hand-rolled, deterministic ``predict()`` that enumerates the discrete action
-space, propagates one step with ``query_env=False``, scores each candidate with
-the value net, and takes the argmax. See ``her_drl_net.py``.
+``ValueNetwork`` (a value model, not an actor). ``predict()`` scores every
+candidate of the discrete action space by reward plus discounted value and takes
+the argmax. See ``her_drl_net.py``.
 
 The selected ``ActionRot(v, r)`` is a unicycle action: ``v`` is the commanded
 forward speed and ``r`` is the change of heading applied over one ``time_step``.
@@ -20,6 +19,7 @@ states (no running mean/var / ob_rms ships with the checkpoint).
 
 from __future__ import annotations
 
+import math
 import pathlib
 
 import numpy as np
@@ -40,6 +40,7 @@ _CHECKPOINT = _HERE / "model" / "best_val.pth"
 _RADIUS: float = 0.3                # robot.radius
 _V_PREF: float = 1.0                # robot.v_pref
 _TIME_STEP: float = 0.25            # env.time_step
+_GOAL_Y: float = 4.0                # sim.circle_radius, the robot's goal is (0, 4) in every training episode
 
 
 class _Runner:
@@ -67,6 +68,22 @@ def _get_runner() -> _Runner:
     return _runner
 
 
+class _TrainingFrame:
+    """The frame the checkpoint was trained in: the goal at (0, _GOAL_Y), straight ahead along +y."""
+
+    def __init__(self, px: float, py: float, gx: float, gy: float) -> None:
+        self._gx, self._gy = gx, gy
+        self.turn = math.pi / 2 - math.atan2(gy - py, gx - px)
+        self._cos, self._sin = math.cos(self.turn), math.sin(self.turn)
+
+    def vector(self, x: float, y: float) -> tuple[float, float]:
+        return self._cos * x - self._sin * y, self._sin * x + self._cos * y
+
+    def point(self, x: float, y: float) -> tuple[float, float]:
+        fx, fy = self.vector(x - self._gx, y - self._gy)
+        return fx, fy + _GOAL_Y
+
+
 def step(features: dict) -> list[float]:
     """Map the bridge feature dict to a differential-drive [v, omega] twist."""
     runner = _get_runner()
@@ -84,8 +101,9 @@ def step(features: dict) -> list[float]:
         vx, vy = 0.0, 0.0
     gx, gy = float(goal_pose[0]), float(goal_pose[1])
 
+    frame = _TrainingFrame(px, py, gx, gy)
     # robot FullState: catogory=0 marks the robot (vs 1 for humans).
-    robot = FullState(px, py, vx, vy, _RADIUS, 0.0, gx, gy, _V_PREF, theta)
+    robot = FullState(*frame.point(px, py), *frame.vector(vx, vy), _RADIUS, 0.0, 0.0, _GOAL_Y, _V_PREF, theta + frame.turn)
 
     humans: list[ObservableState] = []
     peds = features.get("pedestrians")
@@ -95,7 +113,7 @@ def step(features: dict) -> list[float]:
             hx, hy = float(ped[1]), float(ped[2])
             hvx = float(ped[3]) if len(ped) > 3 else 0.0
             hvy = float(ped[4]) if len(ped) > 4 else 0.0
-            humans.append(ObservableState(hx, hy, hvx, hvy, _RADIUS, 1.0))
+            humans.append(ObservableState(*frame.point(hx, hy), *frame.vector(hvx, hvy), _RADIUS, 1.0))
 
     action = runner.act(robot, humans)  # ActionRot(v, r)
 

@@ -7,12 +7,11 @@ multi_human_rl}.py``) so the committed checkpoint ``best_val.pth`` loads with
 RVO2 / socialforce / gym training stack.
 
 ``best_val.pth`` is exactly ``self.model.state_dict()`` of the GAT
-``ValueNetwork`` — a *value* network, not an actor. Action selection is the
-hand-rolled, value-based ``predict()``: enumerate the discrete (speed,
-rotation) action space, propagate one step with ``query_env=False`` (constant
-human velocity), build the agent-centric rotated joint state, score every
-candidate with the GAT value net, and take the argmax. There is no separate
-action net.
+``ValueNetwork``, a *value* network, not an actor. Action selection is the
+value-based ``predict()``: enumerate the discrete (speed, rotation) action space,
+move the robot one step per candidate, score it as the env reward plus the
+discounted value of the resulting state (agents at their current positions), and
+take the argmax.
 
 Module and parameter names (``gat0``, ``gat1``, ``w_r``, ``w_h``,
 ``value_net``) match upstream exactly so the saved ``state_dict`` keys line up
@@ -41,7 +40,6 @@ import torch.nn as nn
 
 # --- upstream crowd_sim/envs/utils/action.py -------------------------------
 ActionRot = namedtuple("ActionRot", ["v", "r"])
-ActionXY = namedtuple("ActionXY", ["vx", "vy"])
 
 
 # --- upstream crowd_nav/data/multi/GAT_DRL/policy.py: helpers ---------------
@@ -177,8 +175,8 @@ class ObservableState:
 class HeRDRLPolicy:
     """Self-contained value-based predictor replicating MultiHumanRL.predict().
 
-    Deterministic test-time path with ``query_env=False`` (constant-velocity
-    human propagation, the only branch usable without the upstream gym env).
+    The reward moves each agent at its observed velocity, where upstream queries
+    its simulator for the agent's next one.
     """
 
     # --- action-space / dynamics constants (multi GAT_DRL config) ----------
@@ -189,6 +187,11 @@ class HeRDRLPolicy:
     V_PREF = 1.0
     TIME_STEP = 0.25                      # env.time_step (multi config)
     GAMMA = 0.9
+    SUCCESS_REWARD = 0.25
+    COLLISION_PENALTY = -0.25
+    GOAL_FACTOR = 0.2
+    DISCOMFORT_PENALTY_FACTOR = 1.0
+    DISCOMFORT_DIST = 0.2
     RADIUS = 0.3
     MULTI_CARTO = True                    # rotate() emits the 14-dim agent block
 
@@ -217,21 +220,37 @@ class HeRDRLPolicy:
         self.rotations = rotations
         self.action_space = action_space
 
-    # --- upstream CADRL.propagate (unicycle branches) ----------------------
-    # Upstream propagates two time steps ahead (time_step * 2) for the lookahead.
-    def _propagate_robot(self, s: FullState, action: ActionRot) -> FullState:
-        next_theta = s.theta + action.r
-        next_vx = action.v * np.cos(next_theta)
-        next_vy = action.v * np.sin(next_theta)
-        next_px = s.px + next_vx * self.TIME_STEP * 2
-        next_py = s.py + next_vy * self.TIME_STEP * 2
-        return FullState(next_px, next_py, next_vx, next_vy, s.radius, s.catogory,
-                         s.gx, s.gy, s.v_pref, next_theta)
+    # --- upstream CADRL.propagate (unicycle branch), one row per action ------
+    def _propagate_robot(self, s: FullState) -> torch.Tensor:
+        actions = torch.tensor(self.action_space, dtype=torch.float64, device=self.device)
+        theta = s.theta + actions[:, 1]
+        vx = actions[:, 0] * torch.cos(theta)
+        vy = actions[:, 0] * torch.sin(theta)
+        rows = torch.tensor(s.tuple(), dtype=torch.float64, device=self.device).repeat(len(actions), 1)
+        rows[:, 0] += vx * self.TIME_STEP
+        rows[:, 1] += vy * self.TIME_STEP
+        rows[:, 2], rows[:, 3], rows[:, 9] = vx, vy, theta
+        return rows
 
-    def _propagate_human(self, s: ObservableState, action: ActionXY) -> ObservableState:
-        next_px = s.px + action.vx * self.TIME_STEP * 2
-        next_py = s.py + action.vy * self.TIME_STEP * 2
-        return ObservableState(next_px, next_py, action.vx, action.vy, s.radius, s.multi)
+    # --- upstream CrowdSim_Hetero.step reward, agents at constant velocity ---
+    def _reward(self, s: FullState, moved: torch.Tensor, agents: torch.Tensor) -> torch.Tensor:
+        start = torch.tensor((s.px, s.py), dtype=torch.float64, device=self.device)
+        goal = torch.tensor((s.gx, s.gy), dtype=torch.float64, device=self.device)
+        to_goal = torch.linalg.norm(moved[:, :2] - goal, dim=1)
+        progress = torch.linalg.norm(start - goal) - to_goal
+
+        offset = (agents[:, :2] - start).unsqueeze(0)
+        travel = (agents[:, 2:4].unsqueeze(0) - moved[:, 2:4].unsqueeze(1)) * self.TIME_STEP
+        along = -(offset * travel).sum(dim=2) / (travel * travel).sum(dim=2).clamp_min(1e-12)
+        closest = torch.linalg.norm(offset + along.clamp(0.0, 1.0).unsqueeze(2) * travel, dim=2)
+        gap = closest - agents[:, 4] - s.radius
+
+        is_human = agents[:, 5] == 1
+        discomfort = ((gap - self.DISCOMFORT_DIST).clamp_max(0.0) * is_human).sum(dim=1)
+        collision = (gap < 0).any(dim=1)
+        arrival = (to_goal < s.radius) & ~collision
+        terminal = self.SUCCESS_REWARD * arrival + self.COLLISION_PENALTY * collision
+        return terminal + self.GOAL_FACTOR * progress + self.DISCOMFORT_PENALTY_FACTOR * discomfort
 
     # --- upstream CADRL.rotate (multi_carto branch) ------------------------
     # raw row layout (robot 10 + agent 6):
@@ -271,7 +290,7 @@ class HeRDRLPolicy:
                                    radius1, da, radius_sum], dim=1)
         return new_state
 
-    # --- upstream MultiHumanRL.predict (query_env=False, eval phase) -------
+    # --- upstream MultiHumanRL.predict (query_env=True, test phase) ---------
     @torch.no_grad()
     def predict(self, robot_state: FullState, agent_states: list[ObservableState]) -> ActionRot:
         # reach_destination: stop if within radius of the goal.
@@ -281,29 +300,15 @@ class HeRDRLPolicy:
         if not agent_states:
             return self._select_greedy_action(robot_state)
 
-        batch_input_tensor = None
-        for action in self.action_space:
-            next_robot_state = self._propagate_robot(robot_state, action)
-            next_agent_states = [
-                self._propagate_human(a, ActionXY(a.vx, a.vy)) for a in agent_states
-            ]
-            batch_next_states = torch.cat([
-                torch.tensor([next_robot_state.tuple() + a.tuple()],
-                             dtype=torch.float32, device=self.device)
-                for a in next_agent_states
-            ], dim=0)
-            batch_input = self.rotate(batch_next_states).unsqueeze(0)
-            if batch_input_tensor is None:
-                batch_input_tensor = batch_input
-            else:
-                batch_input_tensor = torch.cat([batch_input_tensor, batch_input], dim=0)
+        moved = self._propagate_robot(robot_state)
+        agents = torch.tensor([a.tuple() for a in agent_states], dtype=torch.float64, device=self.device)
+        rows = torch.cat([moved.repeat_interleave(len(agents), dim=0), agents.repeat(len(moved), 1)], dim=1)
+        batch = self.rotate(rows.float()).reshape(len(moved), len(agents), -1)
 
-        next_value = self.model(batch_input_tensor, False).squeeze(1)
-        # Reward term is dropped: with query_env=False the upstream reward is a
-        # constant per-action shaping that the GAT value already internalises;
-        # argmax over the value is the deterministic action choice.
-        max_action_index = int(next_value.argmax().item())
-        return self.action_space[max_action_index]
+        next_value = self.model(batch).squeeze(1)
+        discount = self.GAMMA ** (self.TIME_STEP * robot_state.v_pref)
+        value = self._reward(robot_state, moved, agents) + discount * next_value
+        return self.action_space[int(value.argmax().item())]
 
     def _select_greedy_action(self, s: FullState) -> ActionRot:
         # No humans: rotate toward the goal within kinematic limits (upstream
